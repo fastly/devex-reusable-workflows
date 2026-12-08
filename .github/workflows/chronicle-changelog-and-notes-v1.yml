@@ -1,0 +1,109 @@
+name: chronicle / changelog and notes
+
+# On a release, move the unreleased news fragments into the version directory,
+# regenerate CHANGELOG.md, commit both to the release branch, and upload the
+# rendered customer-facing release notes as an artifact.
+#
+# The caller decides when a release happens and supplies the version.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version being released, without a leading `v` (e.g. `0.13.0`).
+        type: string
+        required: true
+      release_branch:
+        description: Branch to commit the regenerated CHANGELOG.md and moved fragments to.
+        type: string
+        required: true
+      chronicle_version:
+        description: The chronicle ref (tag, branch or SHA) to install.
+        type: string
+        required: false
+        default: main
+      chronicle_app_client_id:
+        description: Client ID of a GitHub App that can read fastly/chronicle.
+        type: string
+        required: true
+    secrets:
+      chronicle_app_private_key:
+        description: Private key of the GitHub App that can read fastly/chronicle.
+        required: true
+    outputs:
+      release_notes:
+        description: File name (within the `chronicle-release-notes` artifact) of the rendered release notes.
+        value: release-notes.md
+
+permissions: {}
+
+jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Never cancel a run mid-commit; serialize per version.
+    concurrency:
+      group: chronicle-release-${{ inputs.version }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout the release branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up chronicle
+        id: chronicle
+        # Same-repo action, tracked at main alongside this workflow.
+        uses: fastly/devex-reusable-workflows/actions/setup-chronicle-v1@main # zizmor: ignore[unpinned-uses]
+        with:
+          version: ${{ inputs.chronicle_version }}
+          app_client_id: ${{ inputs.chronicle_app_client_id }}
+          app_private_key: ${{ secrets.chronicle_app_private_key }}
+
+      - name: Require chronicle
+        if: steps.chronicle.outputs.available != 'true'
+        run: |
+          echo "::error::chronicle could not be installed; check the chronicle GitHub App credentials."
+          exit 1
+
+      - name: Move unreleased fragments into the version directory
+        env:
+          VERSION: ${{ inputs.version }}
+        run: chronicle release --version "${VERSION}"
+
+      # Regenerate the whole file: passing --version here would truncate it to
+      # the version being released and destroy its history.
+      - name: Regenerate CHANGELOG.md
+        run: chronicle changelog --output CHANGELOG.md
+
+      - name: Render customer-facing release notes
+        env:
+          VERSION: ${{ inputs.version }}
+        run: chronicle release-notes --version "${VERSION}" --output "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chronicle-release-notes
+          path: ${{ runner.temp }}/release-notes.md
+
+      - name: Commit CHANGELOG.md and moved fragments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git add -A -- CHANGELOG.md releases
+          if git diff --cached --quiet; then
+            echo "No changelog changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update CHANGELOG.md for ${VERSION}"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${RELEASE_BRANCH}"

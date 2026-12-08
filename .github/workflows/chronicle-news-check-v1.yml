@@ -1,0 +1,109 @@
+name: chronicle / news fragment check
+
+# Verify that a pull request added a news fragment, or carries the skip label.
+#
+# Runs `chronicle check` when chronicle can be installed. Pull requests from
+# forks receive no secrets, so the GitHub App token needed to fetch the internal
+# chronicle CLI is unavailable there; in that case an equivalent shell check
+# runs instead, so the gate still applies to outside contributors.
+
+on:
+  workflow_call:
+    inputs:
+      skip_label:
+        description: PR label that waives the news-fragment requirement.
+        type: string
+        required: false
+        default: skip-changelog
+      fragment_dir:
+        description: >-
+          Directory a new fragment must be added to, relative to the repository
+          root. Set this to a release version directory for backport PRs.
+        type: string
+        required: false
+        default: releases/unreleased
+      chronicle_version:
+        description: The chronicle ref (tag, branch or SHA) to install.
+        type: string
+        required: false
+        default: main
+      chronicle_app_client_id:
+        description: Client ID of a GitHub App that can read fastly/chronicle.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      chronicle_app_private_key:
+        description: Private key of the GitHub App that can read fastly/chronicle.
+        required: false
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository contents
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so `git diff base...head` can reach the merge base.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up chronicle
+        id: chronicle
+        # Same-repo action, tracked at main alongside this workflow.
+        uses: fastly/devex-reusable-workflows/actions/setup-chronicle-v1@main # zizmor: ignore[unpinned-uses]
+        with:
+          version: ${{ inputs.chronicle_version }}
+          app_client_id: ${{ inputs.chronicle_app_client_id }}
+          app_private_key: ${{ secrets.chronicle_app_private_key }}
+
+      - name: Check for a news fragment
+        env:
+          HAVE_CHRONICLE: ${{ steps.chronicle.outputs.available }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Comma-separated labels currently on the PR.
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          SKIP_LABEL: ${{ inputs.skip_label }}
+          FRAGMENT_DIR: ${{ inputs.fragment_dir }}
+        run: |
+          set -euo pipefail
+          dir="${FRAGMENT_DIR%/}"
+
+          if [ "${HAVE_CHRONICLE}" = "true" ]; then
+            args=(check --base "${BASE_SHA}" --head "${HEAD_SHA}"
+                  --skip-label "${SKIP_LABEL}" --labels "${PR_LABELS}")
+            # chronicle takes the version directory name, relative to the
+            # configured releases directory.
+            if [ "${dir##*/}" != "unreleased" ]; then
+              args+=(--version-dir "${dir##*/}")
+            fi
+            chronicle "${args[@]}"
+            exit 0
+          fi
+
+          # Fallback mirroring `chronicle check`: pass on the skip label, or on
+          # an added `.md` file directly inside the fragment directory.
+          IFS=',' read -ra labels <<< "${PR_LABELS}"
+          for label in "${labels[@]}"; do
+            if [ "${label}" = "${SKIP_LABEL}" ]; then
+              echo "Skipped: '${SKIP_LABEL}' label present."
+              exit 0
+            fi
+          done
+
+          if ! added="$(git diff --name-only --diff-filter=A "${BASE_SHA}...${HEAD_SHA}")"; then
+            echo "::error::git diff ${BASE_SHA}...${HEAD_SHA} failed; the base or head commit may be unreachable."
+            exit 1
+          fi
+          if printf '%s\n' "${added}" | grep -qE "^${dir}/[^/]+\.md$"; then
+            echo "OK: a news fragment was added under ${dir}/"
+            exit 0
+          fi
+
+          echo "::error::No news fragment was added under ${dir}/. Add one with \`chronicle new\`, or apply the '${SKIP_LABEL}' label if this change needs no release note."
+          exit 1

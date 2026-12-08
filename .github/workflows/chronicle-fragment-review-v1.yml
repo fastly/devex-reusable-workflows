@@ -1,0 +1,138 @@
+name: chronicle / fragment review
+
+# Lint the news fragments a pull request added or changed, and post the result
+# as a single sticky PR comment.
+#
+# Skipped (without failing) when chronicle cannot be installed, which is the
+# case for pull requests from forks: they receive no secrets, and their
+# read-only token could not post the comment anyway. Maintainers should run
+# `chronicle lint` before merging such PRs.
+
+on:
+  workflow_call:
+    inputs:
+      lint_blocking:
+        description: Whether lint errors should fail the check.
+        type: boolean
+        required: false
+        default: true
+      chronicle_version:
+        description: The chronicle ref (tag, branch or SHA) to install.
+        type: string
+        required: false
+        default: main
+      chronicle_app_client_id:
+        description: Client ID of a GitHub App that can read fastly/chronicle.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      chronicle_app_private_key:
+        description: Private key of the GitHub App that can read fastly/chronicle.
+        required: false
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository contents
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up chronicle
+        id: chronicle
+        # Same-repo action, tracked at main alongside this workflow.
+        uses: fastly/devex-reusable-workflows/actions/setup-chronicle-v1@main # zizmor: ignore[unpinned-uses]
+        with:
+          version: ${{ inputs.chronicle_version }}
+          app_client_id: ${{ inputs.chronicle_app_client_id }}
+          app_private_key: ${{ secrets.chronicle_app_private_key }}
+
+      - name: Lint changed fragments
+        id: lint
+        if: steps.chronicle.outputs.available == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          # Check git's own exit code, so an unreachable base/head commit fails
+          # loudly instead of looking like "no fragments changed".
+          if ! diff_output="$(git diff --name-only --diff-filter=AM "${BASE_SHA}...${HEAD_SHA}")"; then
+            echo "::error::git diff ${BASE_SHA}...${HEAD_SHA} failed; the base or head commit may be unreachable."
+            exit 1
+          fi
+          fragments=()
+          while IFS= read -r line; do
+            [ -n "${line}" ] && fragments+=("${line}")
+          done < <(printf '%s\n' "${diff_output}" | grep -E '^releases/.*\.md$' | grep -v '/assets/' || true)
+
+          if [ "${#fragments[@]}" -eq 0 ]; then
+            echo "No fragments changed in this PR." > "${RUNNER_TEMP}/lint-output.txt"
+            echo "status=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          rc=0
+          : > "${RUNNER_TEMP}/lint-output.txt"
+          for f in "${fragments[@]}"; do
+            chronicle lint "$f" >> "${RUNNER_TEMP}/lint-output.txt" 2>&1 || rc=$?
+          done
+          cat "${RUNNER_TEMP}/lint-output.txt"
+
+          if [ "${rc}" -eq 0 ]; then
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=errors" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post sticky review comment
+        if: always() && steps.lint.outputs.status != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LINT_STATUS: ${{ steps.lint.outputs.status }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- chronicle-review -->';
+            const status = process.env.LINT_STATUS;
+            let output = '';
+            try {
+              output = fs.readFileSync(`${process.env.RUNNER_TEMP}/lint-output.txt`, 'utf8').trim();
+            } catch {
+              output = '';
+            }
+
+            const heading = {
+              none: '✅ No news fragments changed in this PR.',
+              ok: '✅ chronicle lint passed.',
+              errors: '❌ chronicle lint found issues.',
+            }[status] || 'chronicle review';
+
+            let body = `${marker}\n### chronicle review\n\n${heading}\n`;
+            if (output) {
+              body += `\n<details><summary>Lint output</summary>\n\n\`\`\`\n${output}\n\`\`\`\n</details>\n`;
+            }
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Fail if lint found issues and blocking is enabled
+        if: inputs.lint_blocking && steps.lint.outputs.status == 'errors'
+        run: |
+          echo "::error::chronicle lint reported errors."
+          exit 1
