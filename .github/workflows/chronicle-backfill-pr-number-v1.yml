@@ -1,0 +1,92 @@
+name: chronicle / backfill PR number
+
+# Fill the current PR number into any news fragment *this PR touched* whose
+# `github_prs` is empty, and push that as a follow-up commit. Fragments that
+# already reference a PR are left untouched.
+#
+# Skipped (without failing) when chronicle cannot be installed, which is the
+# case for pull requests from forks: they receive no secrets, and their
+# read-only token could not push to the fork's branch anyway. Contributors can
+# run `chronicle backfill --pr <number>` locally, or a maintainer can fill
+# `github_prs` in before merging.
+
+on:
+  workflow_call:
+    inputs:
+      chronicle_version:
+        description: The chronicle ref (tag, branch or SHA) to install.
+        type: string
+        required: false
+        default: main
+      chronicle_app_client_id:
+        description: Client ID of a GitHub App that can read fastly/chronicle.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      chronicle_app_private_key:
+        description: Private key of the GitHub App that can read fastly/chronicle.
+        required: false
+
+permissions: {}
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    # Don't react to our own follow-up commit, and never try to push to a fork.
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: write
+    # Serialize runs per PR so two pushes can't race; never cancel mid-push.
+    concurrency:
+      group: chronicle-backfill-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout the PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up chronicle
+        id: chronicle
+        # Same-repo action, tracked at main alongside this workflow.
+        uses: fastly/devex-reusable-workflows/actions/setup-chronicle-v1@main # zizmor: ignore[unpinned-uses]
+        with:
+          version: ${{ inputs.chronicle_version }}
+          app_client_id: ${{ inputs.chronicle_app_client_id }}
+          app_private_key: ${{ secrets.chronicle_app_private_key }}
+
+      # Scoped to the PR's own diff: a fragment this PR didn't touch, notably
+      # an already-released one, must never be stamped with this PR's number.
+      - name: Backfill the PR number
+        if: steps.chronicle.outputs.available == 'true'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: chronicle backfill --pr "${PR_NUMBER}" --changed-since "${BASE_SHA}"
+
+      - name: Commit and push the follow-up
+        if: steps.chronicle.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Only fragments can have changed, so stage exactly those; never
+          # sweep up anything the backfill didn't write.
+          git diff --name-only -z --diff-filter=M -- '*.md' > "${RUNNER_TEMP}/backfilled"
+          if [ ! -s "${RUNNER_TEMP}/backfilled" ]; then
+            echo "No fragments needed backfilling."
+            exit 0
+          fi
+          xargs -0 git add -- < "${RUNNER_TEMP}/backfilled"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: backfill PR #${PR_NUMBER} into news fragment(s)"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${HEAD_REF}"
