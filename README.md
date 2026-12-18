@@ -18,6 +18,58 @@ package.
 
 TODO: Add description
 
+### `chronicle-*-v1.yml`
+
+Workflows for [chronicle](https://github.com/fastly/chronicle) news fragments.
+fastly/chronicle is an internal repository, and public repositories cannot use
+its own reusable workflows, so these wrap the same steps and install the
+chronicle CLI with the `setup-chronicle-v1` action below.
+
+* `chronicle-news-check-v1.yml` - Fails a pull request that adds no news fragment
+  unless it has the skip label. Inputs: `skip_label` (default `skip-changelog`),
+  `fragment_dir` (default `releases/unreleased`).
+* `chronicle-fragment-review-v1.yml` - Runs `chronicle lint` on the fragments a pull
+  request changed and posts a sticky comment. Inputs: `lint_blocking` (default `true`).
+  Needs `pull-requests: write`.
+* `chronicle-backfill-pr-number-v1.yml` - Fills an empty `github_prs` in the pull
+  request's fragments and pushes a follow-up commit. Needs `contents: write`.
+* `chronicle-changelog-and-notes-v1.yml` - Moves unreleased fragments into a version
+  directory, regenerates `CHANGELOG.md`, commits both to the release branch, and
+  uploads the release notes as the `chronicle-release-notes` artifact. Inputs:
+  `version`, `release_branch`. Needs `contents: write`.
+
+All four accept a `chronicle_version` input (a chronicle tag, branch or SHA;
+default `main`), a `chronicle_app_client_id` input, and a
+`chronicle_app_private_key` secret, for a GitHub App installed on fastly/chronicle
+with read access to its contents.
+
+Pull requests from forks receive no secrets, so chronicle can't be installed for
+them. The news check then falls back to an equivalent shell check; the review and
+backfill jobs are skipped. `chronicle-changelog-and-notes-v1.yml` requires the
+credentials and fails without them.
+
+#### Example Usage
+
+```yaml
+name: chronicle
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  news-check:
+    uses: fastly/devex-reusable-workflows/.github/workflows/chronicle-news-check-v1.yml@main
+    permissions:
+      contents: read
+    with:
+      chronicle_app_client_id: ${{ vars.CHRONICLE_APP_CLIENT_ID }}
+    secrets:
+      chronicle_app_private_key: ${{ secrets.CHRONICLE_APP_PRIVATE_KEY }}
+```
+
 ### `process-semver-v1.yml`
 
 Processes a provided string or the tag name as a SemVer.
@@ -212,6 +264,26 @@ jobs:
 ```
 
 ## Actions
+
+### `setup-chronicle-v1`
+
+Installs the chronicle CLI from the internal fastly/chronicle repository and adds it
+to `PATH`. It mints a token from the given GitHub App credentials, downloads a
+prebuilt release binary when `version` is a release tag, and otherwise builds from
+source. Binaries are cached by commit SHA.
+
+#### Inputs
+
+* `app_client_id`, `app_private_key` - Credentials for a GitHub App installed on
+  fastly/chronicle with read access to contents. If either is empty, the action
+  installs nothing and does not fail.
+* `version` - (optional) chronicle tag, branch or SHA. Defaults to `main`.
+* `repository` - (optional) Defaults to `fastly/chronicle`.
+
+#### Outputs
+
+* `available` - `true` if chronicle is on `PATH`, `false` if no credentials were given.
+* `version` - The commit SHA that was installed.
 
 ### `publish-javascript-github-v1`
 

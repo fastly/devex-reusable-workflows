@@ -1,0 +1,181 @@
+name: Set up chronicle
+description: >
+  Install the chronicle CLI from the internal fastly/chronicle repository and add
+  it to PATH. Public repositories cannot reference fastly/chronicle's own actions
+  or workflows, so this action mints a GitHub App token that can read that
+  repository and uses it to download a prebuilt release binary, falling back to
+  building from source. When no App credentials are available (for example on
+  pull requests from forks, which receive no secrets), it installs nothing and
+  reports `available=false` so callers can degrade gracefully.
+
+inputs:
+  app_client_id:
+    description: >
+      Client ID of a GitHub App installed on fastly/chronicle with read access to
+      its contents.
+    required: false
+    default: ""
+  app_private_key:
+    description: Private key for the GitHub App identified by `app_client_id`.
+    required: false
+    default: ""
+  version:
+    description: >
+      The chronicle ref to install: a release tag, branch name, or commit SHA.
+    required: false
+    default: main
+  repository:
+    description: The repository to install chronicle from.
+    required: false
+    default: fastly/chronicle
+
+outputs:
+  available:
+    description: "`true` if chronicle was installed and is on PATH, `false` otherwise."
+    value: ${{ steps.result.outputs.available }}
+  version:
+    description: The commit SHA of the chronicle that was installed.
+    value: ${{ steps.resolve.outputs.sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for GitHub App credentials
+      id: creds
+      shell: bash
+      env:
+        APP_CLIENT_ID: ${{ inputs.app_client_id }}
+        APP_PRIVATE_KEY: ${{ inputs.app_private_key }}
+        REPO: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+        echo "owner=${REPO%%/*}" >> "$GITHUB_OUTPUT"
+        echo "name=${REPO#*/}" >> "$GITHUB_OUTPUT"
+        if [ -n "${APP_CLIENT_ID}" ] && [ -n "${APP_PRIVATE_KEY}" ]; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::No GitHub App credentials for ${REPO} (expected on pull requests from forks); chronicle will not be installed."
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Generate a token for the chronicle repository
+      id: token
+      if: steps.creds.outputs.present == 'true'
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app_client_id }}
+        private-key: ${{ inputs.app_private_key }}
+        owner: ${{ steps.creds.outputs.owner }}
+        repositories: ${{ steps.creds.outputs.name }}
+        permission-contents: read
+
+    - name: Resolve the chronicle version
+      id: resolve
+      if: steps.creds.outputs.present == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        REPO: ${{ inputs.repository }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        # Resolve tags, branches and SHAs alike to a commit, so the cache key
+        # follows a moving branch instead of pinning its first build forever.
+        sha="$(gh api "repos/${REPO}/commits/${VERSION}" --jq .sha)"
+        echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+        os="$(uname -s)"; arch="$(uname -m)"
+        case "${os}-${arch}" in
+          Linux-x86_64)  target="x86_64-unknown-linux-gnu" ;;
+          Linux-aarch64) target="aarch64-unknown-linux-gnu" ;;
+          Darwin-x86_64) target="x86_64-apple-darwin" ;;
+          Darwin-arm64)  target="aarch64-apple-darwin" ;;
+          *)             target="unknown-${os}-${arch}" ;;
+        esac
+        echo "target=${target}" >> "$GITHUB_OUTPUT"
+        echo "install_dir=${RUNNER_TEMP}/chronicle-bin" >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached chronicle binary
+      id: cache
+      if: steps.creds.outputs.present == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.resolve.outputs.install_dir }}
+        key: chronicle-${{ steps.resolve.outputs.sha }}-${{ steps.resolve.outputs.target }}
+
+    - name: Download a prebuilt chronicle binary
+      id: download
+      if: steps.creds.outputs.present == 'true' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        REPO: ${{ inputs.repository }}
+        VERSION: ${{ inputs.version }}
+        TARGET: ${{ steps.resolve.outputs.target }}
+        INSTALL_DIR: ${{ steps.resolve.outputs.install_dir }}
+      run: |
+        set -uo pipefail
+        mkdir -p "${INSTALL_DIR}"
+        asset="chronicle-${TARGET}.tar.gz"
+        tmp="$(mktemp -d)"
+        # Only release tags have prebuilt assets; branches and SHAs fall
+        # through to a source build.
+        if gh release download "${VERSION}" --repo "${REPO}" \
+             --pattern "${asset}" --dir "${tmp}" 2>/dev/null; then
+          tar -xzf "${tmp}/${asset}" -C "${INSTALL_DIR}"
+          chmod +x "${INSTALL_DIR}/chronicle"
+          echo "downloaded=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "No prebuilt ${asset} for ${VERSION}; building from source."
+          echo "downloaded=false" >> "$GITHUB_OUTPUT"
+        fi
+        rm -rf "${tmp}"
+
+    - name: Build chronicle from source
+      if: >-
+        steps.creds.outputs.present == 'true' &&
+        steps.cache.outputs.cache-hit != 'true' &&
+        steps.download.outputs.downloaded != 'true'
+      shell: bash
+      env:
+        TOKEN: ${{ steps.token.outputs.token }}
+        REPO: ${{ inputs.repository }}
+        SHA: ${{ steps.resolve.outputs.sha }}
+        INSTALL_DIR: ${{ steps.resolve.outputs.install_dir }}
+      run: |
+        set -euo pipefail
+        src="$(mktemp -d)"
+        # Authenticate through an environment-scoped extra header rather than a
+        # credentialed URL, so the token is never written to .git/config.
+        auth="$(printf 'x-access-token:%s' "${TOKEN}" | base64 | tr -d '\n')"
+        echo "::add-mask::${auth}"
+        export GIT_CONFIG_COUNT=1
+        export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+        export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"
+        git -C "${src}" init -q
+        git -C "${src}" fetch -q --depth 1 "https://github.com/${REPO}.git" "${SHA}"
+        git -C "${src}" checkout -q FETCH_HEAD
+        unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+
+        cargo install --locked --path "${src}" --root "${RUNNER_TEMP}/cargo-chronicle"
+        mkdir -p "${INSTALL_DIR}"
+        cp "${RUNNER_TEMP}/cargo-chronicle/bin/chronicle" "${INSTALL_DIR}/chronicle"
+        rm -rf "${src}"
+
+    # The PATH entry is a runner-temp directory this action created and filled
+    # itself, so it cannot be steered by untrusted input.
+    - name: Add chronicle to PATH
+      id: result
+      shell: bash
+      env:
+        PRESENT: ${{ steps.creds.outputs.present }}
+        INSTALL_DIR: ${{ steps.resolve.outputs.install_dir }}
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        if [ "${PRESENT}" != "true" ]; then
+          echo "available=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "${INSTALL_DIR}" >> "$GITHUB_PATH"
+        "${INSTALL_DIR}/chronicle" --version
+        echo "available=true" >> "$GITHUB_OUTPUT"
